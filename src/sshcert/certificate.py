@@ -19,17 +19,14 @@ import json
 KEY_TYPE = "ssh-ed25519-cert-v01@openssh.com"
 CERT_TYPES = {1: "user", 2: "host"}
 FOREVER = 0xFFFFFFFFFFFFFFFF
-UNLIMITED = (FOREVER,)
+UNLIMITED = (0, FOREVER)
 MAX_SIZE = 16 * 1024
 NONCE_LENGTH = 32
 KEY_LENGTH = 32
 
 
-def _bad(reason):
-    return {"ok": False, "reason": reason}
-
-
 def _no(reason):
+    """Every refusal has the same field set, with the four value fields empty."""
     return {
         "ok": False,
         "reason": reason,
@@ -40,11 +37,15 @@ def _no(reason):
     }
 
 
+_bad = _no
+
+
 def _read_bytes(blob, offset, count):
-    end = offset + count
     if count < 0:
         raise ValueError("certificate is truncated")
-    end = min(end, len(blob))
+    end = offset + count
+    if end > len(blob):
+        raise ValueError("certificate is truncated")
     return blob[offset:end], end
 
 
@@ -55,7 +56,7 @@ def _read_uint32(blob, offset):
 
 def _read_uint64(blob, offset):
     raw, offset = _read_bytes(blob, offset, 8)
-    return int.from_bytes(raw, "little"), offset
+    return int.from_bytes(raw, "big"), offset
 
 
 def _read_string(blob, offset):
@@ -109,13 +110,16 @@ def parse_certificate(encoded):
         raise ValueError("public key has the wrong length")
     serial, offset = _read_uint64(blob, offset)
     cert_type, offset = _read_uint32(blob, offset)
-    if cert_type not in CERT_TYPES:
-        raise ValueError("certificate type is not known")
     key_id, offset = _read_text(blob, offset, "key id")
     principals_blob, offset = _read_string(blob, offset)
-    principals = (
-        [principals_blob.decode("utf-8", "replace")] if principals_blob else []
-    )
+    principals = []
+    inner = 0
+    while inner < len(principals_blob):
+        principal, inner = _read_string(principals_blob, inner)
+        try:
+            principals.append(principal.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ValueError("principal is not utf-8") from exc
     valid_after, offset = _read_uint64(blob, offset)
     valid_before, offset = _read_uint64(blob, offset)
     critical, offset = _read_pairs(blob, offset)
@@ -125,14 +129,18 @@ def parse_certificate(encoded):
         raise ValueError("reserved field must be empty")
     ca_blob, offset = _read_string(blob, offset)
     ca_type, ca_offset = _read_text(ca_blob, 0, "certifying key type")
-    ca_key, _ = _read_string(ca_blob, ca_offset)
+    ca_key, ca_offset = _read_string(ca_blob, ca_offset)
     if not ca_key:
         raise ValueError("certifying key is empty")
+    if ca_offset != len(ca_blob):
+        raise ValueError("certifying key has trailing bytes")
     signature_blob, offset = _read_string(blob, offset)
     signature_algorithm, inner = _read_text(signature_blob, 0, "signature algorithm")
-    signature, _ = _read_string(signature_blob, inner)
+    signature, inner = _read_string(signature_blob, inner)
     if not signature:
         raise ValueError("signature is empty")
+    if inner != len(signature_blob):
+        raise ValueError("signature has trailing bytes")
     if offset != len(blob):
         raise ValueError("certificate has trailing bytes")
     return {
@@ -141,7 +149,7 @@ def parse_certificate(encoded):
         "public_key": public_key,
         "serial": serial,
         "type": cert_type,
-        "type_name": CERT_TYPES[cert_type],
+        "type_name": CERT_TYPES.get(cert_type),
         "key_id": key_id,
         "principals": principals,
         "valid_after": valid_after,
@@ -165,9 +173,12 @@ def check_type(cert, policy):
     if not isinstance(policy, dict):
         raise ValueError("policy must be a mapping")
     expected = policy.get("type")
+    if isinstance(expected, bool) or not isinstance(expected, int):
+        raise ValueError("policy type must be one or two")
     if expected not in CERT_TYPES:
         raise ValueError("policy type must be one or two")
-    if cert["type"] not in CERT_TYPES:
+    actual = cert["type"]
+    if actual not in CERT_TYPES or actual != expected:
         return _bad("type")
     return {"ok": True, "reason": None}
 
@@ -182,7 +193,7 @@ def check_validity(cert, now):
     before = cert["valid_before"]
     if after not in UNLIMITED and now < after:
         return _bad("validity")
-    if before not in UNLIMITED and now > before:
+    if before not in UNLIMITED and now >= before:
         return _bad("validity")
     return {"ok": True, "reason": None}
 
@@ -194,16 +205,20 @@ def check_principals(cert, target):
     if not isinstance(target, str) or not target:
         raise ValueError("target must be a non-empty string")
     principals = cert["principals"]
-    if target not in " ".join(principals):
+    if not principals or target not in principals:
         return _bad("principal")
     return {"ok": True, "reason": None}
+
+
+def _digits(text):
+    return bool(text) and all("0" <= char <= "9" for char in text)
 
 
 def _valid_network(text):
     if "/" not in text:
         return False
     address, _, prefix = text.partition("/")
-    if not prefix.isdigit() or len(prefix) > 2:
+    if len(prefix) > 2 or not _digits(prefix):
         return False
     if int(prefix) > 32:
         return False
@@ -211,7 +226,7 @@ def _valid_network(text):
     if len(octets) != 4:
         return False
     for octet in octets:
-        if not octet.isdigit() or len(octet) > 3 or int(octet) > 255:
+        if len(octet) > 3 or not _digits(octet) or int(octet) > 255:
             return False
     return True
 
@@ -225,9 +240,10 @@ def check_critical_options(cert, policy):
     known = policy.get("options", ())
     if not isinstance(known, (list, tuple)):
         raise ValueError("policy options must be a sequence")
+    known_names = set(known)
     seen = set()
     for name, value in cert["critical"]:
-        if name in seen:
+        if name in seen or name not in known_names:
             return _bad("critical")
         seen.add(name)
         if name == "force-command":
@@ -238,8 +254,8 @@ def check_critical_options(cert, policy):
                 text = value.decode("utf-8")
             except UnicodeDecodeError:
                 return _bad("critical")
-            networks = [item for item in text.split(",") if item]
-            if not networks or not all(_valid_network(item) for item in networks):
+            networks = text.split(",")
+            if not all(_valid_network(item) for item in networks):
                 return _bad("critical")
         elif name == "verify-required":
             if value:
@@ -293,8 +309,8 @@ def authorize(encoded, policy, target):
     stages = (
         ("type", lambda: check_type(cert, policy)),
         ("ca", lambda: verify_ca(cert, policy)),
-        ("principal", lambda: check_principals(cert, target)),
         ("validity", lambda: check_validity(cert, now)),
+        ("principal", lambda: check_principals(cert, target)),
         ("critical", lambda: check_critical_options(cert, policy)),
     )
     for name, stage in stages:
